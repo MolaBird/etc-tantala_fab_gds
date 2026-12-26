@@ -323,6 +323,32 @@ def _place_1_device(design, wvl, single_side_mirror_hole_num, xc, yc, layer, dat
     return GDS_holes
 
 
+def _sliced_not(beam_polys, holes, layer, datatype=0):
+    """beam - holes, but cut into slabs at the hole centres (and at the beam axis).
+
+    A single boolean gives one keyholed polygon with tens of thousands of vertices,
+    which write_gds must then fracture (very slow, superlinear). Cutting through the
+    hole centres gives small simple polygons; the hole outlines keep exactly the same
+    vertices, the cut lines only add points that lie on the original edges.
+    """
+    (bx0, by0), (bx1, by1) = gdstk.Polygon(
+        np.vstack([p.points for p in beam_polys])).bounding_box()
+    hb = np.array([h.bounding_box() for h in holes])          # (n, 2, 2)
+    hx0, hx1 = hb[:, 0, 0], hb[:, 1, 0]
+    cuts = np.unique(np.round((hx0 + hx1) / 2, 9))
+    xs = np.concatenate(([bx0], cuts[(cuts > bx0) & (cuts < bx1)], [bx1]))
+    ym = (by0 + by1) / 2
+    out = []
+    for a, b in zip(xs[:-1], xs[1:]):
+        near = [holes[m] for m in np.nonzero((hx1 > a) & (hx0 < b))[0]]
+        for ya, yb in ((by0, ym), (ym, by1)):
+            slab = gdstk.rectangle((a, ya), (b, yb))
+            out.extend(gdstk.boolean(slab, near, "not", precision=TOLERANCE,
+                                     layer=layer, datatype=datatype) if near
+                       else [gdstk.rectangle((a, ya), (b, yb), layer=layer, datatype=datatype)])
+    return out
+
+
 def Main_gen_holes(layer=LAYER_MAIN, datatype=0):
     global GDS_devices
     for i, j, k, n in _iter_devices():
@@ -343,13 +369,14 @@ def Main_gen_holes(layer=LAYER_MAIN, datatype=0):
             layer,
             datatype
         )
-        GDS_devices[n] = gdstk.boolean(
-            GDS_devices[n],
-            GDS_holes,
-            "not",
-            precision=TOLERANCE,
-            layer=layer
-        )
+        GDS_devices[n] = _sliced_not(GDS_devices[n], GDS_holes, layer, datatype)
+        # GDS_devices[n] = gdstk.boolean(
+        #     GDS_devices[n],
+        #     GDS_holes,
+        #     "not",
+        #     precision=TOLERANCE,
+        #     layer=layer
+        # )
     # GDS_devices.extend(temp_GDS_devices)
 
 
@@ -455,23 +482,32 @@ def Main_place_undercuts(layer=LAYER_UNDERCUT, datatype=0):
     for i, j in _iter_units():
         xc, yc = PosOfUnits[i, j]
         pad = UNDERCUT_PAD
+        y_t = yc + RelPosYOfDevices[0]
+        y_b = yc + RelPosYOfDevices[-1]
         pos_masks = gdstk.rectangle(
-            (xc - SIDEWALL_GAP/2 + pad, yc - UNITREGION_H/2),
-            (xc + SIDEWALL_GAP/2 - pad, yc + UNITREGION_H/2),
+            (xc - SIDEWALL_GAP/2 + pad, y_t),
+            (xc + SIDEWALL_GAP/2 - pad, y_b),
             layer=layer,
             datatype=datatype
         )
         neg_masks = []
         for _ in range(NANOBEAM_NUM_PER_UNIT):
             neg_masks.extend(GDS_devices_mask.pop(0))
-        GDS_cell.add(
-            *gdstk.boolean(
+        undercuts = gdstk.boolean(
                 pos_masks,
                 neg_masks,
                 "not",
                 precision=TOLERANCE,
                 layer=layer
             )
+        extra_t = undercuts[0].copy()
+        extra_t.translate(0, NANOBEAM_SPACING)
+        extra_b = undercuts[-1].copy()
+        extra_b.translate(0, -NANOBEAM_SPACING)
+        GDS_cell.add(
+            *undercuts,
+            extra_t,
+            extra_b
         )
 
 
@@ -502,15 +538,8 @@ def gen_individual_gds_scale1(folder, layer=LAYER_MAIN, datatype=0):
             gds_cell = gds_lib.new_cell('MAIN')
             holes = _place_1_device(design, wvl, mirror_hole_num, xc, yc, layer=layer, datatype=datatype)
             beam = nanobeam.copy()
-            gds_cell.add(
-                *gdstk.boolean(
-                    beam,
-                    holes,
-                    "not",
-                    precision=TOLERANCE,
-                    layer=layer
-                )
-            )
+            pcc = _sliced_not([beam], holes, layer, datatype)
+            gds_cell.add(*pcc)
             gds_lib.write_gds(folder_path/f'{wvl}-D{i}-M{mirror_hole_num}.gds')
     
 def gen_individual_gds_design3(folder, layer=LAYER_MAIN, datatype=0):
@@ -535,15 +564,8 @@ def gen_individual_gds_design3(folder, layer=LAYER_MAIN, datatype=0):
         gds_cell = gds_lib.new_cell('MAIN')
         holes = _place_1_device(design, wvl, nmir, xc, yc, layer=layer, datatype=datatype)
         beam = nanobeam.copy()
-        gds_cell.add(
-            *gdstk.boolean(
-                beam,
-                holes,
-                "not",
-                precision=TOLERANCE,
-                layer=layer
-            )
-        )
+        pcc = _sliced_not([beam], holes, layer, datatype)
+        gds_cell.add(*pcc)
         gds_lib.write_gds(folder_path/f'{wvl}-D3-M{nmir}.gds')
 
 
@@ -553,7 +575,7 @@ ScaleConfig_fp = "./pcc_designs-comsol_scale-map.json"
 DesignConfig = load_design_config()
 ScaleConfig = load_scale_config()
 
-TOLERANCE = 1e-6
+TOLERANCE = 1e-4
 
 # SCALING_LIST = np.arange(-10, 11, 1) * 0.005 + 1
 WVL_LIST = np.arange(-9 , 10 , dtype=int)*5 + 2923
@@ -586,10 +608,10 @@ COUPLER_REGION_OFFSET_FROM_NANOBEAM = SIDEWALL_GAP/2 - COUPLER_REGION_W - COUPLE
 UNDERCUT_PAD = 2
 
 POSITIONER_RADIUS = 2
-POSITIONER_OFFSET_Y = 15
+POSITIONER_OFFSET_Y = 30
 
 ID_TEXT_SIZE = 12
-ID_TEXT_OFFSET_Y =  30
+ID_TEXT_OFFSET_Y =  45
 
 
 PosOfUnits = np.full((NCOL, NROW, 2), np.nan)
@@ -617,10 +639,10 @@ if __name__ == "__main__":
     init_pos_of_units()
     init_pos_of_nanobeams()
     init_pos_of_couplers()
-    gen_individual_gds_scale1("design_gds-comsol")
+    # gen_individual_gds_scale1("design_gds-comsol")
     # gen_individual_gds_design3("design_gds-comsol-scale_trend")
-    import sys
-    sys.exit(0)
+    # import sys
+    # sys.exit(0)
 
     init_gds_lib()
 
